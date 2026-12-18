@@ -15,8 +15,13 @@ final class FileMonitor: ObservableObject {
 
     private let partialExtensions: Set<String> = ["crdownload", "download", "part", "tmp", "filepart"]
 
+    // One processing run per file at a time. Events that arrive meanwhile ask for a single
+    // re-run afterwards (useful after "unstable"), instead of a second run racing the first.
+    private let inFlightLock = NSLock()
+    private var inFlight: [String: Bool] = [:]   // path -> re-run requested
+
     init(metadataExtractor: PDFMetadataExtractor = PDFMetadataExtractor(),
-         processedTracker: ProcessedFileTracker = ProcessedFileTracker()) {
+         processedTracker: ProcessedFileTracker = .shared) {
         self.metadataExtractor = metadataExtractor
         self.processedTracker = processedTracker
 
@@ -75,6 +80,9 @@ final class FileMonitor: ObservableObject {
             eventStream = nil
         }
         processingQueue.cancelAllOperations()
+        inFlightLock.lock()
+        inFlight.removeAll()
+        inFlightLock.unlock()
         if hasSecurityScopedAccess {
             folderURL?.stopAccessingSecurityScopedResource()
             hasSecurityScopedAccess = false
@@ -102,12 +110,10 @@ final class FileMonitor: ObservableObject {
                 if self.partialExtensions.contains(url.pathExtension.lowercased()) { continue }
                 if self.processedTracker.hasProcessed(url) { continue }
                 queued += 1
-                self.processingQueue.addOperation { [weak self] in
-                    self?.processPDFFile(at: url)
-                }
+                self.enqueue(url)
             }
             if queued > 0 {
-                DispatchQueue.main.async { self.onError?("Queued \(queued) PDF\(queued == 1 ? "" : "s")") }
+                print("Queued \(queued) PDF\(queued == 1 ? "" : "s") in \(folderURL.lastPathComponent)")
             }
         }
     }
@@ -137,10 +143,32 @@ final class FileMonitor: ObservableObject {
             let ext = url.pathExtension.lowercased()
             if ext != "pdf" { continue }
 
-            processingQueue.addOperation { [weak self] in
-                self?.processPDFFile(at: url)
-            }
+            enqueue(url)
         }
+    }
+
+    func enqueue(_ url: URL) {
+        let key = url.standardizedFileURL.path
+        inFlightLock.lock()
+        if inFlight[key] != nil {
+            inFlight[key] = true
+            inFlightLock.unlock()
+            return
+        }
+        inFlight[key] = false
+        inFlightLock.unlock()
+        processingQueue.addOperation { [weak self] in
+            self?.runProcessing(url, key: key)
+        }
+    }
+
+    private func runProcessing(_ url: URL, key: String) {
+        processPDFFile(at: url)
+        inFlightLock.lock()
+        let rerun = inFlight[key] ?? false
+        inFlight[key] = nil
+        inFlightLock.unlock()
+        if rerun { enqueue(url) }
     }
 
     private func processPDFFile(at fileURL: URL) {
@@ -155,12 +183,12 @@ final class FileMonitor: ObservableObject {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
 
         if hasSibling(matchingExtensions: partialExtensions, near: fileURL) {
-            self.onError?("Skipping (still downloading): \(fileURL.lastPathComponent)")
+            print("Skipping (still downloading): \(fileURL.lastPathComponent)")
             return
         }
 
         if !waitForStableSize(fileURL) {
-            self.onError?("Skipping unstable file: \(fileURL.lastPathComponent)")
+            print("Skipping unstable file: \(fileURL.lastPathComponent)")
             return
         }
 
@@ -173,7 +201,7 @@ final class FileMonitor: ObservableObject {
 
             if newFileURL.standardizedFileURL == fileURL.standardizedFileURL {
                 processedTracker.markProcessed(fileURL)
-                self.onError?("File \(fileURL.lastPathComponent) already has correct name")
+                print("Already correctly named: \(fileURL.lastPathComponent)")
                 return
             }
 
@@ -196,7 +224,9 @@ final class FileMonitor: ObservableObject {
             lastSize = size
             if i < attempts - 1 { Thread.sleep(forTimeInterval: delay) }
         }
-        return lastSize > 0
+        // Still changing (or empty) after all attempts: not stable. The file's next FSEvent,
+        // or the scan at the next launch, retries it.
+        return false
     }
 
     private func hasSibling(matchingExtensions exts: Set<String>, near url: URL) -> Bool {

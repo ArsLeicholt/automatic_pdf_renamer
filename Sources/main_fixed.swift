@@ -11,7 +11,7 @@ private final class PatternMenuChange: NSObject {
     }
 }
 
-class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate {
+class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var folderManager = SimpleFolderManager()
     private var menu: NSMenu!
@@ -20,6 +20,7 @@ class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate {
     private static let folderItemTag = 1001
     private var addFolderMenuItem: NSMenuItem!
     private var statusMenuItem: NSMenuItem!
+    private var lastActivityMenuItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -43,6 +44,7 @@ class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate {
     private func setupMenu() {
         menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
 
         let titleItem = NSMenuItem(title: "Automatic PDF Renamer", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
@@ -65,6 +67,12 @@ class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         statusMenuItem = statusLine
+
+        let lastActivity = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        lastActivity.isEnabled = false
+        lastActivity.isHidden = true
+        menu.addItem(lastActivity)
+        lastActivityMenuItem = lastActivity
 
         menu.addItem(NSMenuItem.separator())
 
@@ -107,8 +115,44 @@ class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate {
             insertIndex += 1
         }
 
+        for missing in folderManager.unavailableFolders {
+            let item = NSMenuItem(title: "📁 \(missing.name) (not available)", action: nil, keyEquivalent: "")
+            item.tag = Self.folderItemTag
+            let submenu = NSMenu()
+            let pathItem = NSMenuItem(title: missing.path, action: nil, keyEquivalent: "")
+            pathItem.isEnabled = false
+            submenu.addItem(pathItem)
+            let note = NSMenuItem(title: "Could not be opened at launch; kept for the next launch", action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            submenu.addItem(note)
+            submenu.addItem(NSMenuItem.separator())
+            let remove = NSMenuItem(title: "Remove this folder", action: #selector(removeUnavailableFolder(_:)), keyEquivalent: "")
+            remove.target = self
+            remove.representedObject = missing.id
+            submenu.addItem(remove)
+            item.submenu = submenu
+            menu.insertItem(item, at: insertIndex)
+            insertIndex += 1
+        }
+
         let count = folderManager.monitoredFolders.count
         statusMenuItem.title = "Status: Monitoring \(count) folder\(count == 1 ? "" : "s")"
+
+        if let message = folderManager.lastStatusMessage, !message.isEmpty {
+            let maxLength = 70
+            let shown = message.count > maxLength ? String(message.prefix(maxLength - 1)) + "…" : message
+            lastActivityMenuItem.title = "Last: \(shown)"
+            lastActivityMenuItem.isHidden = false
+        } else {
+            lastActivityMenuItem.isHidden = true
+        }
+    }
+
+    // Rebuild just before the menu is shown, so counts and the last message are current.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        updateMenu()
+        updateLaunchAtLoginMenuState()
     }
 
     private func buildFolderSubmenu(for folder: SimpleMonitoredFolder) -> NSMenu {
@@ -167,6 +211,12 @@ class PDFRenamerMenuBarApp: NSObject, NSApplicationDelegate {
         guard let folderId = sender.representedObject as? UUID,
               let folder = folderManager.monitoredFolders.first(where: { $0.id == folderId }) else { return }
         folderManager.removeFolder(folder)
+        updateMenu()
+    }
+
+    @objc private func removeUnavailableFolder(_ sender: NSMenuItem) {
+        guard let folderId = sender.representedObject as? UUID else { return }
+        folderManager.removeUnavailableFolder(id: folderId)
         updateMenu()
     }
 

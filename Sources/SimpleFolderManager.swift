@@ -41,12 +41,25 @@ class SimpleFolderManager {
     private var fileMonitors: [UUID: FileMonitor] = [:]
     private let userDefaultsKey = "MonitoredFolders"
     private let hasInitializedKey = "HasInitializedDefaults"
+    /// Last good bookmark per folder, reused on save (re-created only for new or stale ones).
+    private var bookmarkCache: [UUID: Data] = [:]
+    /// Saved folders whose bookmark did not resolve at launch (e.g. a drive not mounted).
+    /// They are written back unchanged on every save so the setting is not lost.
+    private var unresolvedFolders: [PersistedMonitoredFolder] = []
 
     init() {
         loadSavedFolders()
     }
     
     func addFolder(url: URL, pattern: NamingPattern) {
+        let path = Self.canonicalPath(url)
+        if monitoredFolders.contains(where: { Self.canonicalPath($0.url) == path }) {
+            lastStatusMessage = "Already monitored: \(url.lastPathComponent)"
+            return
+        }
+        // A saved entry for this folder that could not be opened at launch is replaced.
+        unresolvedFolders.removeAll { Self.storedPath(of: $0.bookmarkData).map(Self.canonicalPath) == path }
+
         let folder = SimpleMonitoredFolder(url: url, namingPattern: pattern)
         monitoredFolders.append(folder)
         startMonitoring(folder: folder)
@@ -61,6 +74,7 @@ class SimpleFolderManager {
         }
         
         monitoredFolders.removeAll { $0.id == folder.id }
+        bookmarkCache.removeValue(forKey: folder.id)
         updateMonitoringStatus()
         saveFolders()
     }
@@ -97,6 +111,33 @@ class SimpleFolderManager {
         monitor.startMonitoring(folderURL: folder.url, namingPattern: folder.namingPattern)
     }
 
+    /// Saved folders that could not be opened at launch, for the menu (they stay saved
+    /// until removed, and are monitored again at a launch where they can be opened).
+    var unavailableFolders: [(id: UUID, name: String, path: String)] {
+        unresolvedFolders.map { entry in
+            let path = Self.storedPath(of: entry.bookmarkData) ?? "unknown location"
+            return (entry.id, (path as NSString).lastPathComponent, path)
+        }
+    }
+
+    func removeUnavailableFolder(id: UUID) {
+        unresolvedFolders.removeAll { $0.id == id }
+        saveFolders()
+    }
+
+    /// Path recorded inside a bookmark, read without resolving or accessing it.
+    static func storedPath(of bookmarkData: Data) -> String? {
+        URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: bookmarkData)?.path
+    }
+
+    static func canonicalPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    static func canonicalPath(_ path: String) -> String {
+        canonicalPath(URL(fileURLWithPath: path))
+    }
+
     private func stopMonitoring(folderId: UUID) {
         guard let monitor = fileMonitors[folderId] else { return }
         monitor.stopMonitoring()
@@ -107,7 +148,8 @@ class SimpleFolderManager {
         if let index = monitoredFolders.firstIndex(where: { $0.id == folderId }) {
             monitoredFolders[index].processedCount += 1
             totalProcessedFiles += 1
-            lastStatusMessage = "Processed: \(fileName)"
+            lastStatusMessage = "Renamed: \(fileName)"
+            saveFolders()
         }
     }
     
@@ -116,13 +158,19 @@ class SimpleFolderManager {
     }
     
     private func saveFolders() {
-        let persistedFolders: [PersistedMonitoredFolder] = monitoredFolders.compactMap { folder in
+        var persistedFolders: [PersistedMonitoredFolder] = monitoredFolders.compactMap { folder in
             do {
-                let bookmarkData = try folder.url.bookmarkData(
-                    options: .withSecurityScope,
-                    includingResourceValuesForKeys: nil,
-                    relativeTo: nil
-                )
+                let bookmarkData: Data
+                if let cached = bookmarkCache[folder.id] {
+                    bookmarkData = cached
+                } else {
+                    bookmarkData = try folder.url.bookmarkData(
+                        options: .withSecurityScope,
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
+                    )
+                    bookmarkCache[folder.id] = bookmarkData
+                }
                 return PersistedMonitoredFolder(
                     id: folder.id,
                     bookmarkData: bookmarkData,
@@ -135,6 +183,7 @@ class SimpleFolderManager {
                 return nil
             }
         }
+        persistedFolders += unresolvedFolders
 
         do {
             let data = try JSONEncoder().encode(persistedFolders)
@@ -181,7 +230,20 @@ class SimpleFolderManager {
 
     private func decodeSavedFolders(from data: Data) throws -> [SimpleMonitoredFolder] {
         if let persistedFolders = try? JSONDecoder().decode([PersistedMonitoredFolder].self, from: data) {
-            return persistedFolders.compactMap(resolvePersistedFolder)
+            // The same folder saved twice (older versions allowed adding it again) is kept once.
+            var seenPaths = Set<String>()
+            let resolved = persistedFolders.compactMap(resolvePersistedFolder).filter { folder in
+                let isFirst = seenPaths.insert(Self.canonicalPath(folder.url)).inserted
+                if !isFirst {
+                    bookmarkCache.removeValue(forKey: folder.id)
+                    print("Dropping duplicate saved folder: \(folder.url.path)")
+                }
+                return isFirst
+            }
+            unresolvedFolders.removeAll { entry in
+                Self.storedPath(of: entry.bookmarkData).map { seenPaths.contains(Self.canonicalPath($0)) } ?? false
+            }
+            return resolved
         }
         
         let legacyFolders = try JSONDecoder().decode([LegacyPersistedMonitoredFolder].self, from: data)
@@ -207,12 +269,14 @@ class SimpleFolderManager {
             )
             
             if isStale {
-                // Refresh stale bookmarks on the next save cycle.
+                // Not cached, so the next save re-creates the bookmark from the resolved URL.
                 DispatchQueue.main.async {
                     self.saveFolders()
                 }
+            } else {
+                bookmarkCache[folder.id] = folder.bookmarkData
             }
-            
+
             return SimpleMonitoredFolder(
                 id: folder.id,
                 url: resolvedURL,
@@ -221,7 +285,8 @@ class SimpleFolderManager {
                 isActive: folder.isActive
             )
         } catch {
-            print("Failed to resolve saved folder bookmark: \(error)")
+            print("Failed to resolve saved folder bookmark (kept for the next launch): \(error)")
+            unresolvedFolders.append(folder)
             return nil
         }
     }

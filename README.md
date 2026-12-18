@@ -8,9 +8,9 @@ Automatic PDF Renamer is a lightweight macOS menu bar utility designed for resea
 
 ## Features
 
-- **Persistent folder list** — your monitored folders survive restarts via security-scoped bookmarks
+- **Persistent folder list** — your monitored folders survive restarts via security-scoped bookmarks; a folder that cannot be opened at launch (e.g. on a disconnected drive) stays in the list as *not available* and is monitored again at the next launch where it can be opened
 - **Recursive monitoring** — subfolders are watched too
-- **DOI & arXiv online enrichment** — when local metadata is thin, looks up the DOI or arXiv ID via Crossref / arXiv and fills in title / author / journal / year
+- **DOI & arXiv online enrichment** — when the embedded metadata is incomplete, looks up the DOI or arXiv ID via Crossref / arXiv, checks that the record belongs to this PDF, and fills in title / author / journal / publication year
 - **Download-safe** — waits for the file size to stabilise and skips `.crdownload` / `.part` / `.download` siblings before touching anything
 - **Concurrent initial scan** — processes up to 3 PDFs in parallel via an OperationQueue (no more `sleep(0.5)` between files)
 - **Per-folder naming pattern** — pick a different pattern for each watched folder from its submenu
@@ -53,7 +53,7 @@ cd automatic_pdf_renamer
 1. Launch the app — look for the document icon in your menu bar
 2. Click → **Add Folder to Monitor…**
 3. Hover any folder in the menu to pick its naming pattern, reveal it in Finder, or remove it
-4. Drop PDFs into the folder; they get renamed in the background
+4. Drop PDFs into the folder; they get renamed in the background. The menu shows how many files each folder has renamed and the last rename or problem (**Last: …**)
 
 Example transformation (illustrative; the result depends on what the PDF's metadata and text contain):
 
@@ -66,12 +66,21 @@ Fields that cannot be found are filled with placeholders: `Unknown_Author`, `Unk
 
 ## How online enrichment works
 
-When the embedded PDF metadata is missing fields, the app extracts text from the first two pages and looks for:
+When the embedded PDF metadata is missing fields (title, author, journal/subject or date), the app extracts text from the first two pages and looks for, page 1 first:
 
 - A DOI (`10.xxxx/yyyy`) → resolved via the [Crossref REST API](https://api.crossref.org)
 - An arXiv identifier written as `arXiv:2401.12345` or as an `arxiv.org/abs/…` / `arxiv.org/pdf/…` link (new-style IDs `YYMM.NNNN` or `YYMM.NNNNN`, optional version suffix) → resolved via the [arXiv API](https://export.arxiv.org/api/query). A bare number such as `2401.12345` without the `arXiv:` prefix is not detected.
 
-Results are merged into the local metadata before the filename is built. Each request has a short timeout; if the network is down or the lookup fails, the app falls back to text-only extraction.
+A record is used only if its title is printed on page 1 of the PDF (or is the same as the PDF's embedded title), so a DOI of a cited paper does not rename the file after that paper. Titles of fewer than six words must stand on their own line(s); longer titles may also be found inside the text. arXiv DOIs (`10.48550/arXiv.…`) are looked up at arXiv. At most three identifiers are looked up per PDF.
+
+Which value wins:
+
+| Field | Order |
+|---|---|
+| Title, author, journal | embedded PDF metadata → verified online record → guess from the page text |
+| Year | publication year of the verified online record → creation date of the PDF file |
+
+Each request has a short timeout; if the network is down or no record can be verified, the app falls back to the embedded metadata and the page text.
 
 ## Naming patterns
 
