@@ -10,173 +10,149 @@ struct PDFMetadata {
     let creationDate: Date?
     let modificationDate: Date?
     let keywords: [String]
-    
+
     var firstAuthor: String? {
-        guard let author = author, !author.isEmpty else { return nil }
-        
-        let cleanedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        let separators = [",", ";", " and ", " & ", "\n"]
-        for separator in separators {
-            if cleanedAuthor.contains(separator) {
-                let authors = cleanedAuthor.components(separatedBy: separator)
-                if let firstAuthor = authors.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !firstAuthor.isEmpty {
-                    return extractLastName(from: firstAuthor)
-                }
-            }
-        }
-        
-        return extractLastName(from: cleanedAuthor)
+        guard let author = author else { return nil }
+        return AuthorParser.firstAuthorLastName(from: author)
     }
-    
+
     var year: String? {
         guard let date = creationDate else { return nil }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy"
+        formatter.timeZone = TimeZone(identifier: "UTC")
         return formatter.string(from: date)
-    }
-    
-    private func extractLastName(from fullName: String) -> String {
-        let components = fullName.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
-        
-        if components.count >= 2 {
-            return components.last ?? fullName
-        }
-        
-        return fullName
     }
 }
 
-class PDFMetadataExtractor {
-    
+final class PDFMetadataExtractor {
+    private let onlineResolver: OnlineMetadataResolver?
+
+    init(onlineResolver: OnlineMetadataResolver? = OnlineMetadataResolver.shared) {
+        self.onlineResolver = onlineResolver
+    }
+
     func extractMetadata(from fileURL: URL) throws -> PDFMetadata {
         guard let pdfDocument = PDFDocument(url: fileURL) else {
             throw PDFMetadataError.unableToOpenPDF
         }
-        
-        let documentAttributes = pdfDocument.documentAttributes
-        
-        var title = documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String
-        var author = documentAttributes?[PDFDocumentAttribute.authorAttribute] as? String
-        let subject = documentAttributes?[PDFDocumentAttribute.subjectAttribute] as? String
-        let creator = documentAttributes?[PDFDocumentAttribute.creatorAttribute] as? String
-        let producer = documentAttributes?[PDFDocumentAttribute.producerAttribute] as? String
-        let creationDate = documentAttributes?[PDFDocumentAttribute.creationDateAttribute] as? Date
-        let modificationDate = documentAttributes?[PDFDocumentAttribute.modificationDateAttribute] as? Date
-        
+
+        let attrs = pdfDocument.documentAttributes
+
+        var title = (attrs?[PDFDocumentAttribute.titleAttribute] as? String)?.nilIfBlank
+        var author = (attrs?[PDFDocumentAttribute.authorAttribute] as? String)?.nilIfBlank
+        var subject = (attrs?[PDFDocumentAttribute.subjectAttribute] as? String)?.nilIfBlank
+        let creator = (attrs?[PDFDocumentAttribute.creatorAttribute] as? String)?.nilIfBlank
+        let producer = (attrs?[PDFDocumentAttribute.producerAttribute] as? String)?.nilIfBlank
+        var creationDate = attrs?[PDFDocumentAttribute.creationDateAttribute] as? Date
+        let modDate = attrs?[PDFDocumentAttribute.modificationDateAttribute] as? Date
+
         var keywords: [String] = []
-        if let keywordsString = documentAttributes?[PDFDocumentAttribute.keywordsAttribute] as? String {
-            keywords = keywordsString.components(separatedBy: CharacterSet(charactersIn: ",;")).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if let kw = attrs?[PDFDocumentAttribute.keywordsAttribute] as? String {
+            keywords = kw.components(separatedBy: CharacterSet(charactersIn: ",;"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
         }
-        
-        // If metadata is missing, try to extract from text content
-        if title == nil || author == nil {
-            let extractedText = try extractTextFromFirstPages(from: fileURL, pageLimit: 2)
-            
-            if title == nil {
-                title = extractTitleFromText(extractedText)
-            }
-            
-            if author == nil {
-                author = extractAuthorFromText(extractedText)
+
+        let needsLocal = title == nil || author == nil
+        let needsOnline = onlineResolver != nil && (title == nil || author == nil || subject == nil || creationDate == nil)
+        let firstPagesText = (needsLocal || needsOnline) ? extractText(from: pdfDocument, pageLimit: 2) : ""
+
+        if title == nil { title = extractTitleFromText(firstPagesText) }
+        if author == nil { author = extractAuthorFromText(firstPagesText) }
+
+        if let resolver = onlineResolver,
+           title == nil || author == nil || subject == nil || creationDate == nil {
+            if let doi = OnlineMetadataResolver.findDOI(in: firstPagesText),
+               let online = resolver.resolveDOI(doi) {
+                title = title ?? online.title
+                author = author ?? online.author
+                subject = subject ?? online.journal
+                creationDate = creationDate ?? online.year
+            } else if let arxiv = OnlineMetadataResolver.findArxivID(in: firstPagesText),
+                      let online = resolver.resolveArxiv(arxiv) {
+                title = title ?? online.title
+                author = author ?? online.author
+                subject = subject ?? online.journal
+                creationDate = creationDate ?? online.year
             }
         }
-        
-        let metadata = PDFMetadata(
+
+        return PDFMetadata(
             title: title,
             author: author,
             subject: subject,
             creator: creator,
             producer: producer,
             creationDate: creationDate,
-            modificationDate: modificationDate,
+            modificationDate: modDate,
             keywords: keywords
         )
-        
-        return metadata
     }
-    
+
+    private func extractText(from pdfDocument: PDFDocument, pageLimit: Int) -> String {
+        var extracted = ""
+        let maxPages = min(pageLimit, pdfDocument.pageCount)
+        for i in 0..<maxPages {
+            if let page = pdfDocument.page(at: i), let s = page.string {
+                extracted += s + "\n"
+            }
+        }
+        return extracted
+    }
+
     private func extractTitleFromText(_ text: String) -> String? {
         let lines = text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        
-        // Look for the first substantial line that could be a title
+
         for line in lines.prefix(10) {
             if line.count > 10 && line.count < 200 && !line.contains("@") && !line.contains("http") {
-                // Clean up common title patterns
-                let cleanedLine = line
+                let cleaned = line
                     .replacingOccurrences(of: "^\\d+\\s*", with: "", options: .regularExpression)
                     .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                
-                if cleanedLine.count > 10 {
-                    return cleanedLine
+                if cleaned.count > 10 {
+                    return cleaned
                 }
             }
         }
-        
         return nil
     }
-    
+
     private func extractAuthorFromText(_ text: String) -> String? {
         let lines = text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        
-        // Look for author patterns
+
         for (index, line) in lines.enumerated() {
-            // Skip very short lines and lines that look like headers
-            if line.count < 5 || line.count > 100 {
-                continue
-            }
-            
-            // Look for common author patterns
-            if line.range(of: "^[A-Z][a-z]+ [A-Z][a-z]+", options: .regularExpression) != nil ||
-               line.range(of: "^[A-Z]\\. [A-Z][a-z]+", options: .regularExpression) != nil ||
-               line.range(of: "and ", options: .caseInsensitive) != nil {
-                
-                // Make sure it's not a title (usually comes after title)
-                if index > 0 && index < 15 {
-                    return line
-                }
+            if line.count < 5 || line.count > 100 { continue }
+            let hasName = line.range(of: "^[A-Z][a-z]+ [A-Z][a-z]+", options: .regularExpression) != nil
+                || line.range(of: "^[A-Z]\\. [A-Z][a-z]+", options: .regularExpression) != nil
+                || line.range(of: "\\band\\b", options: .caseInsensitive) != nil
+            if hasName, index > 0, index < 15 {
+                return line
             }
         }
-        
         return nil
-    }
-    
-    func extractTextFromFirstPages(from fileURL: URL, pageLimit: Int = 3) throws -> String {
-        guard let pdfDocument = PDFDocument(url: fileURL) else {
-            throw PDFMetadataError.unableToOpenPDF
-        }
-        
-        var extractedText = ""
-        let maxPages = min(pageLimit, pdfDocument.pageCount)
-        
-        for pageIndex in 0..<maxPages {
-            if let page = pdfDocument.page(at: pageIndex) {
-                if let pageText = page.string {
-                    extractedText += pageText + "\n"
-                }
-            }
-        }
-        
-        return extractedText
     }
 }
 
 enum PDFMetadataError: LocalizedError {
     case unableToOpenPDF
     case noMetadataFound
-    
+
     var errorDescription: String? {
         switch self {
-        case .unableToOpenPDF:
-            return "Unable to open PDF file"
-        case .noMetadataFound:
-            return "No metadata found in PDF"
+        case .unableToOpenPDF: return "Unable to open PDF file"
+        case .noMetadataFound: return "No metadata found in PDF"
         }
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
